@@ -1,8 +1,9 @@
 # LibreHardwareMonitor device for CoolerControl
 
-Display a GPU monitored by LibreHardwareMonitor in Windows as a dedicated
-CoolerControl device on Linux. The included configuration matches an NVIDIA
-GeForce RTX 3090 passed through to a KVM/QEMU guest.
+Display a GPU monitored by [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
+in Windows as a dedicated CoolerControl device on Linux. The included
+configuration matches an NVIDIA GeForce RTX 3090 passed through to a KVM/QEMU
+guest.
 
 | Reading | Channels in the example |
 | --- | --- |
