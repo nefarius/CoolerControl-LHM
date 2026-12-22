@@ -1,0 +1,552 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import fcntl
+import ipaddress
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import subprocess
+from threading import Event, Thread
+import time
+import tomllib
+from urllib.parse import urlsplit
+
+import grpc
+import protocol
+
+VERSION = "0.5.0"
+SERVICE_ID = "lhm-device"
+SOCKET = Path("/tmp/cc-lhm-device/telemetry.sock")
+HWMON = Path("/sys/class/hwmon")
+CONTROL_TEMP_ID = "airflow_temp"
+SHUTDOWN_NOTICE_SECONDS = 30
+DNS_CACHE_SECONDS = 300
+UNITS = {"temp": "°C", "watts": "W", "mhz": "MHz", "rpm": "RPM", "duty": "%"}
+NUMBER = re.compile(r"([+-]?[0-9]+(?:[.,][0-9]+)?)\s*(\S+)")
+READ_ERRORS = (OSError, ValueError, RecursionError, subprocess.TimeoutExpired)
+
+
+@dataclass(frozen=True)
+class Sensor:
+    id: str
+    label: str
+    kind: str
+    source: str
+    duty: str | None = None
+
+
+@dataclass(frozen=True)
+class HostTemperature:
+    chip: str
+    label: str
+    offset_c: float = 0
+
+
+@dataclass(frozen=True)
+class VmFallback:
+    domain: str
+    gpu_temperature: str
+    host_temperatures: tuple[HostTemperature, ...]
+    startup_grace_seconds: float = 60
+    shutdown_notice_path: str | None = None
+
+
+@dataclass(frozen=True)
+class Config:
+    url: str
+    hardware_id: str
+    hardware_name: str
+    device_id: str
+    name: str
+    poll_interval: float
+    timeout: float
+    sensors: tuple[Sensor, ...]
+    vm_fallback: VmFallback | None = None
+
+    @classmethod
+    def load(cls, path):
+        with path.open("rb") as file:
+            data = tomllib.load(file)
+        sensors = tuple(Sensor(**item) for item in data.pop("sensors"))
+        fallback = data.pop("vm_fallback", None)
+        if fallback is not None:
+            local = tuple(HostTemperature(**item) for item in fallback.pop("host_temperatures"))
+            fallback = VmFallback(**fallback, host_temperatures=local)
+            if not isinstance(fallback.domain, str) or not re.fullmatch(
+                    r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", fallback.domain):
+                raise ValueError("vm_fallback.domain must be a libvirt domain name or UUID")
+            if not any(s.kind == "temp" and s.id == fallback.gpu_temperature for s in sensors):
+                raise ValueError("vm_fallback.gpu_temperature must be a configured temperature ID")
+            grace = fallback.startup_grace_seconds
+            if type(grace) not in (int, float) or not 0 <= grace <= 120:
+                raise ValueError("vm_fallback.startup_grace_seconds must be 0–120")
+            notice = fallback.shutdown_notice_path
+            if notice is not None and (not isinstance(notice, str)
+                                       or not Path(notice).is_absolute() or "\0" in notice):
+                raise ValueError("vm_fallback.shutdown_notice_path must be an absolute file path")
+            if not local or any(not item.chip or not item.label or not -30 <= item.offset_c <= 30
+                                for item in local):
+                raise ValueError("configure host temperature labels with offsets from -30 to 30°C")
+            if any(s.id == CONTROL_TEMP_ID for s in sensors):
+                raise ValueError(f"{CONTROL_TEMP_ID} is reserved for the VM fallback")
+        config = cls(**data, sensors=sensors, vm_fallback=fallback)
+        url = urlsplit(config.url)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0
+                or url.path != "/data.json" or url.query or url.fragment
+                or url.username is not None or any(c.isspace() for c in config.url)):
+            raise ValueError("url must be an HTTP(S) URL ending in /data.json")
+        if not (0.5 <= config.poll_interval <= 10 and 0.1 <= config.timeout <= 10):
+            raise ValueError("poll_interval must be 0.5–10 s and timeout 0.1–10 s")
+        for value in (config.hardware_id, config.hardware_name, config.device_id, config.name):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("hardware_id, hardware_name, device_id and name are required")
+        if not sensors or len({sensor.id for sensor in sensors}) != len(sensors):
+            raise ValueError("configure at least one sensor with a unique id")
+        for sensor in sensors:
+            if sensor.kind not in ("rpm", "temp", "watts", "mhz"):
+                raise ValueError(f"{sensor.id}: unknown sensor kind {sensor.kind}")
+            if not all(isinstance(s, str) and s.strip()
+                       for s in (sensor.id, sensor.label, sensor.source)):
+                raise ValueError("sensor id, label and source must be nonempty strings")
+            if sensor.duty is not None and (
+                    sensor.kind != "rpm" or not isinstance(sensor.duty, str)
+                    or not sensor.duty.strip()):
+                raise ValueError(f"{sensor.id}: duty must be a nonempty fan sensor ID")
+        return config
+
+
+def nodes(root):
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            yield node
+            children = node.get("Children")
+            if isinstance(children, list):
+                pending.extend(reversed(children))
+
+
+def reading(node, kind):
+    for key in ("RawValue", "Value"):
+        raw = node.get(key)
+        match = NUMBER.fullmatch(raw.strip()) if isinstance(raw, str) else None
+        if not match or match[2] != UNITS[kind]:
+            continue
+        value = float(match[1].replace(",", "."))
+        if not math.isfinite(value):
+            continue
+        if kind in ("rpm", "mhz"):
+            if 0 <= value <= 2**32 - 1:
+                return round(value)
+        elif kind == "temp" or (kind == "duty" and 0 <= value <= 100) or (
+                kind == "watts" and value >= 0):
+            return value
+    return None
+
+
+def make_status(payload, config):
+    reply = protocol.StatusResponse()
+    gpu = next((node for node in nodes(payload)
+                if node.get("HardwareId") == config.hardware_id
+                and node.get("Text") == config.hardware_name), None)
+    if gpu is None:
+        raise ValueError("configured LHM hardware ID and name were not found")
+
+    indexed = {}
+    prefix = config.hardware_id + "/"
+    for node in nodes(gpu):
+        sensor_id = node.get("SensorId")
+        if isinstance(sensor_id, str) and sensor_id.startswith(prefix):
+            indexed.setdefault(sensor_id[len(prefix):], []).append(node)
+
+    def get(source, kind):
+        matches = indexed.get(source, ())
+        # LHM sometimes reuses an ID for different readings. Only use unambiguous IDs.
+        return reading(matches[0], kind) if len(matches) == 1 else None
+
+    for sensor in config.sensors:
+        value = get(sensor.source, sensor.kind)
+        if sensor.kind == "rpm":
+            duty = get(sensor.duty, "duty")
+            if value is not None or duty is not None:
+                speed = reply.status.add(id=sensor.id).speed
+                if value is not None:
+                    speed.rpm = value
+                if duty is not None:
+                    speed.duty = duty
+        elif value is not None:
+            setattr(reply.status.add(id=sensor.id), sensor.kind, value)
+    if not reply.status:
+        raise ValueError("LHM returned no usable readings for the configured sensors")
+    return reply
+
+
+class DnsCache:
+    def __init__(self, ttl=DNS_CACHE_SECONDS):
+        self.ttl = ttl
+        self._entry = None
+
+    def invalidate(self):
+        self._entry = None
+
+    def resolve(self, url):
+        parts = urlsplit(url)
+        host = parts.hostname
+        if not host:
+            return None
+        try:
+            ipaddress.ip_address(host)
+            return None
+        except ValueError:
+            pass
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        key = (host, port)
+        if self._entry is not None:
+            cached_key, expires, value = self._entry
+            if cached_key == key and now() < expires:
+                return value
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            self._entry = None
+            return None
+        addrs = []
+        seen = set()
+        for _, _, _, _, sockaddr in infos:
+            raw = sockaddr[0]
+            if "%" in raw:
+                continue
+            try:
+                ip = ipaddress.ip_address(raw)
+            except ValueError:
+                continue
+            formatted = f"[{ip}]" if ip.version == 6 else str(ip)
+            if formatted not in seen:
+                seen.add(formatted)
+                addrs.append(formatted)
+        if not addrs:
+            self._entry = None
+            return None
+        value = f"{host}:{port}:{','.join(addrs)}"
+        self._entry = (key, now() + self.ttl, value)
+        return value
+
+
+def fetch(config, resolver=None):
+    command = [
+        "/usr/bin/curl", "--disable", "--globoff", "--silent", "--show-error", "--fail",
+        "--noproxy", "*", "--proto", "=http,https", "--max-time", str(config.timeout),
+        "--max-filesize", str(2 * 1024 * 1024),
+    ]
+    resolve_arg = resolver.resolve(config.url) if resolver is not None else None
+    if resolve_arg:
+        command.extend(["--resolve", resolve_arg])
+    command.extend(["--", config.url])
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True, timeout=config.timeout + 1, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        if resolver is not None:
+            resolver.invalidate()
+        raise
+    if result.returncode:
+        if resolver is not None:
+            resolver.invalidate()
+        raise ValueError(result.stderr.decode(errors="replace").strip()
+                         or f"curl exited with code {result.returncode}")
+    return make_status(json.loads(result.stdout), config)
+
+
+def guest_state(domain):
+    try:
+        result = subprocess.run(
+            ["/usr/bin/virsh", "--readonly", "--connect", "qemu:///system", "domstate", domain],
+            env={**os.environ, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=1, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if result.returncode == 0:
+        return {b"shut off": "off", b"running": "running"}.get(result.stdout.strip(), "unknown")
+    return "unknown"
+
+
+def host_temperature(sources):
+    readings = {}
+    for path in HWMON.glob("hwmon*"):
+        try:
+            chip = (path / "name").read_text().strip()
+        except OSError:
+            continue
+        if not any(source.chip == chip for source in sources):
+            continue
+        for label in path.glob("temp*_label"):
+            try:
+                key = (chip, label.read_text().strip())
+                value = int(label.with_name(label.name.replace("_label", "_input")).read_text())
+            except (OSError, ValueError):
+                continue
+            readings.setdefault(key, []).append(value / 1000)
+    values = []
+    for source in sources:
+        matches = readings.get((source.chip, source.label), ())
+        if len(matches) != 1 or not 0 <= matches[0] <= 150:
+            raise ValueError(f"host temperature {source.chip}/{source.label} unavailable or ambiguous")
+        values.append(matches[0] + source.offset_c)
+    return max(0, min(100, max(values)))
+
+
+def now():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+class Sampler:
+    def __init__(self, config):
+        self.config = config
+        self.dns_cache = DnsCache()
+        self.was_off = False
+        self.startup_deadline = 0
+        self.sample_deadline = None
+        self.guest_ready_since = None
+        self.last_guest_temp = None
+
+    def sample(self):
+        self.sample_deadline = None
+        fallback = self.config.vm_fallback
+        if fallback is None:
+            return fetch(self.config, self.dns_cache), "guest telemetry"
+
+        state = guest_state(fallback.domain)
+        if state != "running":
+            self.dns_cache.invalidate()
+            self.startup_deadline = 0
+            self.guest_ready_since = None
+            self.last_guest_temp = None
+        if state == "off":
+            self.was_off = True
+            return self.add_host_temp(protocol.StatusResponse()), "host fallback"
+        if state == "running" and self.was_off:
+            self.startup_deadline = now() + fallback.startup_grace_seconds
+        self.was_off = False
+
+        try:
+            status = fetch(self.config, self.dns_cache)
+        except READ_ERRORS:
+            result = self.bridge_missing_core(protocol.StatusResponse())
+            if result is None:
+                raise
+            return result
+
+        for item in status.status:
+            if item.id == fallback.gpu_temperature and item.HasField("temp"):
+                self.startup_deadline = 0
+                if state == "running":
+                    if self.guest_ready_since is None:
+                        self.guest_ready_since = time.time()
+                    self.last_guest_temp = item.temp
+                status.status.add(id=CONTROL_TEMP_ID, temp=item.temp)
+                return status, "guest telemetry"
+
+        return self.bridge_missing_core(status) or (status, "guest telemetry")
+
+    def bridge_missing_core(self, status):
+        if now() < self.startup_deadline:
+            self.sample_deadline = self.startup_deadline
+            return self.add_host_temp(status), "host startup fallback"
+
+        notice_path = self.config.vm_fallback.shutdown_notice_path
+        if notice_path is None or self.guest_ready_since is None:
+            return None
+        try:
+            notice = Path(notice_path).stat(follow_symlinks=False)
+        except OSError:
+            return None
+        age = time.time() - notice.st_mtime
+        if (not stat.S_ISREG(notice.st_mode) or notice.st_mtime < self.guest_ready_since
+                or not 0 <= age < SHUTDOWN_NOTICE_SECONDS):
+            return None
+        self.sample_deadline = now() + SHUTDOWN_NOTICE_SECONDS - age
+        return self.add_host_temp(status, self.last_guest_temp), "host shutdown fallback"
+
+    def add_host_temp(self, status, minimum=0):
+        sources = self.config.vm_fallback.host_temperatures
+        value = max(minimum, host_temperature(sources))
+        status.status.add(id=CONTROL_TEMP_ID, temp=value)
+        return status
+
+
+class DeviceService:
+    def __init__(self, config):
+        self.config = config
+        self.started = now()
+        self.snapshot = (0, b"")
+        self.devices = protocol.ListDevicesResponse()
+        device = self.devices.devices.add(id=config.device_id, name=config.name,
+                                          uid_info=f"{SERVICE_ID}:{config.device_id}")
+        number = 0
+        for sensor in config.sensors:
+            if sensor.kind == "temp":
+                number += 1
+                temp = device.info.temps[sensor.id]
+                temp.label = sensor.label
+                temp.number = number
+            else:
+                channel = device.info.channels[sensor.id]
+                channel.label = sensor.label
+                if sensor.kind == "rpm":
+                    channel.speed_options.max_duty = 100
+                    channel.speed_options.fixed_enabled = False
+        if config.vm_fallback:
+            temp = device.info.temps[CONTROL_TEMP_ID]
+            temp.label = "Airflow Temperature (VM-aware)"
+            temp.number = number + 1
+
+    def poll(self, stop):
+        sampler = Sampler(self.config)
+        source = None
+        delay = self.config.poll_interval
+        while not stop.is_set():
+            try:
+                status, sample_source = sampler.sample()
+            except READ_ERRORS as exc:
+                self.snapshot = (0, b"")
+                if source != "unavailable":
+                    logging.warning("Temperature or telemetry unavailable (%s)", exc)
+                source = "unavailable"
+                self.wait_for_retry(stop, delay)
+                delay = min(delay * 2, 15)
+            else:
+                expires = now() + self.config.poll_interval + self.config.timeout + 1
+                if sampler.sample_deadline is not None:
+                    expires = min(expires, sampler.sample_deadline)
+                self.snapshot = (expires, status.SerializeToString())
+                if source != sample_source:
+                    logging.info("Using %s (%d channels)", sample_source, len(status.status))
+                source = sample_source
+                delay = self.config.poll_interval
+                stop.wait(delay)
+
+    def wait_for_retry(self, stop, delay):
+        fallback = self.config.vm_fallback
+        interval = self.config.poll_interval
+        if fallback:
+            while delay > interval:
+                if stop.wait(interval) or guest_state(fallback.domain) == "off":
+                    return
+                delay -= interval
+        stop.wait(delay)
+
+    def _health(self, request, context):
+        # The local service is ready even while the VM is offline.
+        return protocol.HealthResponse(name=SERVICE_ID, version=VERSION, status=1,
+                                       uptime_seconds=int(now() - self.started))
+
+    def _list(self, request, context):
+        return self.devices
+
+    def _device(self, request, context):
+        if request.device_id != self.config.device_id:
+            context.abort(grpc.StatusCode.NOT_FOUND, "Unknown device")
+
+    def _initialize(self, request, context):
+        self._device(request, context)
+        return protocol.Empty()
+
+    def _status(self, request, context):
+        self._device(request, context)
+        expires, payload = self.snapshot
+        if now() >= expires:
+            return b""
+        return payload
+
+    def _noop(self, request, context):
+        return protocol.Empty()
+
+    def register(self, server):
+        def rpc(callback, request=protocol.Empty, serializer=None):
+            return grpc.unary_unary_rpc_method_handler(
+                callback, request_deserializer=request.FromString,
+                response_serializer=serializer or (lambda reply: reply.SerializeToString()),
+            )
+
+        methods = {
+            "Health": rpc(self._health),
+            "ListDevices": rpc(self._list),
+            "InitializeDevice": rpc(self._initialize, protocol.DeviceRequest),
+            "Status": rpc(self._status, protocol.DeviceRequest, lambda payload: payload),
+            "Shutdown": rpc(self._noop),
+        }
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(
+            protocol.SERVICE, methods),))
+
+
+def serve(config, socket):
+    directory = socket.parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise RuntimeError(f"{directory} must be a private directory owned by the plugin user")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if socket.is_socket():
+            socket.unlink()
+        elif os.path.lexists(socket):
+            raise RuntimeError(f"{socket} exists and is not a socket")
+
+        stop = Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: stop.set())
+        service = DeviceService(config)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            server = grpc.server(workers)
+            service.register(server)
+            address = f"unix:{socket}"
+            server.add_insecure_port(address)
+            server.start()
+            poller = Thread(target=service.poll, args=(stop,), daemon=True)
+            poller.start()
+            try:
+                stop.wait()
+            finally:
+                stop.set()
+                server.stop(grace=0).wait()
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read-only LibreHardwareMonitor device service")
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.toml"))
+    parser.add_argument("--socket", type=Path, default=SOCKET)
+    parser.add_argument("--check", action="store_true", help="fetch and print one telemetry sample")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        config = Config.load(args.config)
+        if args.check:
+            status, source = Sampler(config).sample()
+            logging.info("Using %s", source)
+            print(status, end="")
+        else:
+            serve(config, args.socket)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        logging.error("%s", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

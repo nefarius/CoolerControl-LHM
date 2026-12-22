@@ -1,0 +1,57 @@
+url = "http://windows-vm.lan:8085/data.json"
+hardware_id = "/gpu-nvidia/0"
+hardware_name = "NVIDIA GeForce RTX 3090"
+device_id = "windows-rtx3090"
+name = "NVIDIA GeForce RTX 3090 (Windows VM)"
+poll_interval = 2.0
+timeout = 3.0
+
+[[sensors]]
+id = "fan1"
+label = "GPU Fan 1"
+kind = "rpm"
+source = "fan/1"
+duty = "control/1"
+
+[[sensors]]
+id = "fan2"
+label = "GPU Fan 2"
+kind = "rpm"
+source = "fan/2"
+duty = "control/2"
+
+[[sensors]]
+id = "gpu_core_temp"
+label = "GPU Core"
+kind = "temp"
+source = "temperature/0"
+
+[[sensors]]
+id = "gpu_hotspot"
+label = "GPU Hot Spot"
+kind = "temp"
+source = "temperature/2"
+
+[[sensors]]
+id = "gpu_memory_junction"
+label = "GPU Memory Junction"
+kind = "temp"
+source = "temperature/3"
+
+[[sensors]]
+id = "gpu_package"
+label = "GPU Package Power"
+kind = "watts"
+source = "power/0"
+
+[[sensors]]
+id = "gpu_core_clock"
+label = "GPU Core Clock"
+kind = "mhz"
+source = "clock/0"
+
+[[sensors]]
+id = "gpu_memory_clock"
+label = "GPU Memory Clock"
+kind = "mhz"
+source = "clock/4"

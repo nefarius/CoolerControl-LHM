@@ -1,0 +1,7 @@
+id = "lhm-device"
+type = "device"
+version = "0.5.0"
+description = "Read-only GPU telemetry from LibreHardwareMonitor"
+address = "/tmp/cc-lhm-device/telemetry.sock"
+executable = "lhm-device"
+privileged = false
